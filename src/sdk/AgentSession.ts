@@ -471,11 +471,11 @@ export interface AgentSession {
   hasDeferredSession(): boolean;
 }
 
-const SDK_IDLE_TIMEOUT_MS = 180_000;
-// SDK ceiling: passed as the second arg to session.sendAndWait so the
-// SDK's own (wall-clock, non-idle-aware) timeout doesn't fire before
-// our idle watchdog. Set high; our bumpIdleTimer is the actual guard.
-const SDK_HARD_CEILING_MS = 30 * 60_000;
+// session.sendAndWait defaults to a 60s wall-clock timeout. Wait
+// indefinitely instead (matching the Copilot CLI) so long reasoning,
+// slow tools, and pending approvals aren't cut off. Users cancel via
+// Stop; disconnects and session errors still reject the wait.
+const SDK_SEND_TIMEOUT_MS = Number.POSITIVE_INFINITY;
 const STOP_TIMEOUT_MS = 5_000;
 /** Resume attempts on a session that still exists before starting a new one. */
 const MAX_RESUME_FAILURES = 2;
@@ -615,12 +615,6 @@ export class CopilotAgentSession implements AgentSession {
   private currentStreamPush:
     | ((ev: StreamEvent) => void)
     | null = null;
-  /**
-   * Set during sendMessageStreaming. Resets the idle timeout when called.
-   * handlePermission calls it on permission requests so that long-running
-   * approval flows don't trip the idle watchdog.
-   */
-  private bumpIdleTimer: (() => void) | null = null;
   /**
    * Set during sendMessageStreaming: follow-up delivery/withdrawal and
    * the cancel hook that lets `cancelCurrent` end a stream that is only
@@ -814,31 +808,9 @@ export class CopilotAgentSession implements AgentSession {
     this.toolCallsThisTurn = [];
     this.activeMcpCallsByServer.clear();
     this.lifecycleCancelledMcpCallIds.clear();
-    let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const bumpIdleTimer = (): void => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        timedOut = true;
-        try {
-          this.session?.abort?.();
-        } catch (e) {
-          console.warn("[AgentSession] abort on timeout failed", e);
-        }
-      }, SDK_IDLE_TIMEOUT_MS);
-    };
-    bumpIdleTimer();
-    // sendMessage (non-streaming) has no intermediate activity hooks
-    // so the idle timer here behaves as a wall-clock budget. The
-    // streaming path resets it on each delta / tool event.
     try {
       const outgoing = this.wrapWithPreamble(text);
-      const resp = await this.session.sendAndWait(outgoing, SDK_HARD_CEILING_MS);
-      if (timedOut) {
-        throw new Error(
-          `Model went idle for over ${SDK_IDLE_TIMEOUT_MS / 1000}s`,
-        );
-      }
+      const resp = await this.session.sendAndWait(outgoing, SDK_SEND_TIMEOUT_MS);
       return {
         content: extractText(resp) ?? "",
         toolCalls: this.toolCallsThisTurn,
@@ -852,8 +824,6 @@ export class CopilotAgentSession implements AgentSession {
         }
       }
       throw err;
-    } finally {
-      if (timer) clearTimeout(timer);
     }
   }
 
@@ -997,7 +967,6 @@ export class CopilotAgentSession implements AgentSession {
       const prevDeltas = deltasSinceAssistantMessage;
       anyConsumed = true;
       idleSeen = false;
-      bumpIdleTimer();
       const event: StreamEvent = {
         type: "follow_up_consumed",
         id,
@@ -1031,7 +1000,6 @@ export class CopilotAgentSession implements AgentSession {
         if (cancelled) throw new Error("The reply was stopped.");
         if (followUps.has(id)) throw new Error(`Duplicate follow-up id ${id}`);
         inFlightSends += 1;
-        bumpIdleTimer();
         const record: TrackedFollowUp = {
           text,
           mode,
@@ -1131,7 +1099,6 @@ export class CopilotAgentSession implements AgentSession {
         unsubDelta = session.on("assistant.message_delta", (event) => {
           const delta = event?.data?.deltaContent;
           if (typeof delta === "string" && delta.length > 0) {
-            bumpIdleTimer();
             deltasSinceAssistantMessage = true;
             push({ type: "delta", text: delta });
           }
@@ -1143,7 +1110,6 @@ export class CopilotAgentSession implements AgentSession {
         unsubToolStart = session.on("tool.execution_start", (event) => {
           const d = event?.data;
           if (!d || typeof d.toolCallId !== "string") return;
-          bumpIdleTimer();
           const source = classifyToolSource(
             d.mcpServerName ? "mcp" : undefined,
             d.toolName,
@@ -1189,7 +1155,6 @@ export class CopilotAgentSession implements AgentSession {
           const d = event?.data;
           if (!d || typeof d.toolCallId !== "string") return;
           if (this.lifecycleCancelledMcpCallIds.has(d.toolCallId)) return;
-          bumpIdleTimer();
           const existing = this.toolCallsThisTurn.find(
             (c) => c.id === d.toolCallId,
           );
@@ -1272,7 +1237,6 @@ export class CopilotAgentSession implements AgentSession {
             segmentLastAssistant = content;
             deltasSinceAssistantMessage = false;
           }
-          bumpIdleTimer();
         });
         unsubIdle = session.on("session.idle", (event) => {
           if (event?.agentId) return;
@@ -1329,27 +1293,6 @@ export class CopilotAgentSession implements AgentSession {
       unsubError = undefined;
     };
 
-    let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const bumpIdleTimer = (): void => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        timedOut = true;
-        wakeup();
-        // Abort the session this stream belongs to; `this.session` may
-        // already be a different one.
-        if (typeof session.abort === "function") {
-          void Promise.resolve(session.abort()).catch((e) =>
-            console.warn("[AgentSession] abort on timeout failed", e),
-          );
-        }
-      }, SDK_IDLE_TIMEOUT_MS);
-    };
-    bumpIdleTimer();
-    // Expose to handlePermission so the idle timer also resets when
-    // the SDK asks for permission (an explicit sign of model activity).
-    this.bumpIdleTimer = bumpIdleTimer;
-
     let settled = false; // sendAndWait has resolved or rejected
     let finalContent = "";
     let failure: unknown = null;
@@ -1371,7 +1314,7 @@ export class CopilotAgentSession implements AgentSession {
     // ended) only finish with a root `session.idle` seen after the last
     // consumption.
     const isFinished = (): boolean => {
-      if (failure || timedOut) return true;
+      if (failure) return true;
       if (!settled) return false;
       // A held consumption must be released (or dropped) before ending.
       if (deferring > 0) return false;
@@ -1385,7 +1328,7 @@ export class CopilotAgentSession implements AgentSession {
     // the queue draining loop below.
     const outgoing = this.wrapWithPreamble(text, options?.priorContext);
     session
-      .sendAndWait(outgoing, SDK_HARD_CEILING_MS)
+      .sendAndWait(outgoing, SDK_SEND_TIMEOUT_MS)
       .then(
         (resp) => {
           settled = true;
@@ -1394,14 +1337,7 @@ export class CopilotAgentSession implements AgentSession {
         },
         (err) => {
           settled = true;
-          // Check timeout BEFORE abort detection: a timeout-triggered
-          // abort error must surface as a timeout failure, not be
-          // silently swallowed as a user cancellation.
-          if (timedOut) {
-            failure = new Error(
-              `Model went idle for over ${SDK_IDLE_TIMEOUT_MS / 1000}s`,
-            );
-          } else if (isAbortError(err)) {
+          if (isAbortError(err)) {
             // User-initiated cancel (or any other abort path) — end
             // the stream cleanly, no failure.
           } else {
@@ -1435,11 +1371,6 @@ export class CopilotAgentSession implements AgentSession {
       cleanupSubscription();
       this.clearFollowUps();
 
-      if (!failure && timedOut) {
-        failure = new Error(
-          `Model went idle for over ${SDK_IDLE_TIMEOUT_MS / 1000}s`,
-        );
-      }
       if (failure) {
         if (this.opts.onAuthError && isAuthErrorLocal(failure)) {
           try {
@@ -1459,8 +1390,6 @@ export class CopilotAgentSession implements AgentSession {
         toolCalls: this.toolCallsThisTurn,
       };
     } finally {
-      if (timer) clearTimeout(timer);
-      this.bumpIdleTimer = null;
       acceptingDeltas = false;
       cleanupSubscription();
       this.currentStreamPush = null;
@@ -2290,10 +2219,6 @@ export class CopilotAgentSession implements AgentSession {
   private async handlePermission(
     request: SdkPermissionRequest,
   ): Promise<SdkPermissionResult> {
-    // Permission requests are clear evidence of model activity; reset
-    // the streaming idle watchdog so a long approval prompt doesn't
-    // trip the timeout.
-    this.bumpIdleTimer?.();
     const normalised: PermissionRequest = {
       kind: request.kind ?? "(unknown)",
       toolName: request.toolName,
