@@ -3,6 +3,14 @@
 All notable changes to this project are documented in this file.
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.12.1] - 2026-12-07
+
+Long-running replies are no longer cut off after 180 seconds.
+
+### Fixed
+
+- **Replies could fail with "Model went idle for over 180s" during normal work.** The plugin aborted a turn after 180 seconds without streamed text or tool events. Long reasoning, a single slow tool or MCP call, an approval prompt left open for over 3 minutes, or a slow first response on a busy machine ended the turn with that error. Turns also had a 30-minute overall limit. Both limits are removed: like the Copilot CLI, the plugin now waits until the reply finishes, fails, or you press Stop. Disconnects and session errors still end the turn with an error. (`src/sdk/AgentSession.ts`.)
+
 ## [0.12.0] - 2026-11-23
 
 The agent now has batch tools for bulk task changes, moves, renames, and find/replace, a tool for one targeted edit inside a note, and is told never to change vault files with shell commands. This release also fixes an Obsidian crash (blank window) when starting a new chat or updating the plugin.
